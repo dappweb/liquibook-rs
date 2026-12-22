@@ -1,6 +1,6 @@
 # liquibook-rs
 
-High-performance, zero-dependency, deterministic order matching engine in Rust, open-sourced by [DappWeb](https://dappweb.io) under the MIT License.
+High-performance, zero-dependency, deterministic order matching engine in Rust, open-sourced by [DappWeb](https://dappweb.ai) under the MIT License.
 
 It provides two engines in one crate:
 

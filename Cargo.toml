@@ -5,7 +5,7 @@ edition = "2021"
 description = "High-performance deterministic order matching engine in Rust — OCI Liquibook port + Binance-style spot engine"
 license = "MIT"
 repository = "https://github.com/dappweb/liquibook-rs"
-homepage = "https://dappweb.io"
+homepage = "https://dappweb.ai"
 keywords = ["orderbook", "matching-engine", "trading", "exchange", "liquibook"]
 categories = ["finance", "data-structures"]
 
