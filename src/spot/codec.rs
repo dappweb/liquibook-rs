@@ -17,11 +17,16 @@ use crate::types::Side;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     Truncated,
-    InvalidTag { what: &'static str, tag: u8 },
+    InvalidTag {
+        what: &'static str,
+        tag: u8,
+    },
     BadMagic,
     UnsupportedVersion(u32),
     /// A complete record or snapshot failed its checksum.
-    Checksum { offset: usize },
+    Checksum {
+        offset: usize,
+    },
     TrailingBytes,
     InvalidConfig(&'static str),
     /// The snapshot is well formed but describes an impossible state.
@@ -52,7 +57,11 @@ const CRC_TABLE: [u32; 256] = {
         let mut c = i as u32;
         let mut k = 0;
         while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
             k += 1;
         }
         table[i] = c;
@@ -146,7 +155,10 @@ impl<'a> Reader<'a> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.u64()?)),
-            tag => Err(DecodeError::InvalidTag { what: "option", tag }),
+            tag => Err(DecodeError::InvalidTag {
+                what: "option",
+                tag,
+            }),
         }
     }
     /// A collection length, bounded by the bytes left so a corrupt length
@@ -182,31 +194,69 @@ macro_rules! tag_enum {
 }
 
 tag_enum!(put_side, get_side, Side, "side", [Side::Buy, Side::Sell]);
-tag_enum!(put_type, get_type, OrderType, "order type", [
-    OrderType::Limit,
-    OrderType::LimitMaker,
-    OrderType::Market,
-    OrderType::StopLoss,
-    OrderType::StopLossLimit,
-    OrderType::TakeProfit,
-    OrderType::TakeProfitLimit,
-]);
-tag_enum!(put_tif, get_tif, TimeInForce, "time in force", [
-    TimeInForce::Gtc,
-    TimeInForce::Ioc,
-    TimeInForce::Fok,
-]);
-tag_enum!(put_stp, get_stp, StpMode, "stp mode", [
-    StpMode::None,
-    StpMode::ExpireTaker,
-    StpMode::ExpireMaker,
-    StpMode::ExpireBoth,
-]);
-tag_enum!(put_mode, get_mode, CancelReplaceMode, "cancel-replace mode", [
-    CancelReplaceMode::StopOnFailure,
-    CancelReplaceMode::AllowFailure,
-]);
-tag_enum!(put_kind, get_kind, ListKind, "list kind", [ListKind::Oco, ListKind::Oto, ListKind::Otoco]);
+tag_enum!(
+    put_type,
+    get_type,
+    OrderType,
+    "order type",
+    [
+        OrderType::Limit,
+        OrderType::LimitMaker,
+        OrderType::Market,
+        OrderType::StopLoss,
+        OrderType::StopLossLimit,
+        OrderType::TakeProfit,
+        OrderType::TakeProfitLimit,
+    ]
+);
+tag_enum!(
+    put_tif,
+    get_tif,
+    TimeInForce,
+    "time in force",
+    [TimeInForce::Gtc, TimeInForce::Ioc, TimeInForce::Fok,]
+);
+tag_enum!(
+    put_stp,
+    get_stp,
+    StpMode,
+    "stp mode",
+    [
+        StpMode::None,
+        StpMode::ExpireTaker,
+        StpMode::ExpireMaker,
+        StpMode::ExpireBoth,
+    ]
+);
+tag_enum!(
+    put_mode,
+    get_mode,
+    CancelReplaceMode,
+    "cancel-replace mode",
+    [
+        CancelReplaceMode::StopOnFailure,
+        CancelReplaceMode::AllowFailure,
+    ]
+);
+tag_enum!(
+    put_status,
+    get_status,
+    TradingStatus,
+    "trading status",
+    [
+        TradingStatus::Normal,
+        TradingStatus::CancelOnly,
+        TradingStatus::Halted,
+        TradingStatus::Auction,
+    ]
+);
+tag_enum!(
+    put_kind,
+    get_kind,
+    ListKind,
+    "list kind",
+    [ListKind::Oco, ListKind::Oto, ListKind::Otoco]
+);
 
 fn put_order(w: &mut Writer, o: &NewOrder) {
     w.u64(o.id);
@@ -221,6 +271,8 @@ fn put_order(w: &mut Writer, o: &NewOrder) {
     w.u32(o.trailing_delta);
     w.u64(o.iceberg_qty);
     put_stp(w, o.stp);
+    w.u64(o.client_order_id);
+    w.u64(o.user_data);
 }
 
 fn get_order(r: &mut Reader) -> Result<NewOrder, DecodeError> {
@@ -237,6 +289,8 @@ fn get_order(r: &mut Reader) -> Result<NewOrder, DecodeError> {
         trailing_delta: r.u32()?,
         iceberg_qty: r.u64()?,
         stp: get_stp(r)?,
+        client_order_id: r.u64()?,
+        user_data: r.u64()?,
     })
 }
 
@@ -301,6 +355,14 @@ fn put_command(w: &mut Writer, cmd: &Command) {
             put_order(w, above);
             put_order(w, below);
         }
+        Command::SetStatus(status) => {
+            w.u8(8);
+            put_status(w, *status);
+        }
+        Command::UpdateConfig(config) => {
+            w.u8(9);
+            put_config(w, config);
+        }
     }
 }
 
@@ -336,7 +398,14 @@ fn get_command(r: &mut Reader) -> Result<Command, DecodeError> {
             above: get_order(r)?,
             below: get_order(r)?,
         },
-        tag => return Err(DecodeError::InvalidTag { what: "command", tag }),
+        8 => Command::SetStatus(get_status(r)?),
+        9 => Command::UpdateConfig(get_config(r)?),
+        tag => {
+            return Err(DecodeError::InvalidTag {
+                what: "command",
+                tag,
+            })
+        }
     })
 }
 
@@ -438,7 +507,7 @@ pub fn read_journal(bytes: &[u8]) -> Result<JournalRead, DecodeError> {
 }
 
 const MAGIC: &[u8; 8] = b"LQBSPOT\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 fn put_config(w: &mut Writer, c: &SymbolConfig) {
     for v in [
@@ -492,7 +561,12 @@ fn get_config(r: &mut Reader) -> Result<SymbolConfig, DecodeError> {
             ask_up_bps: r.u32()?,
             ask_down_bps: r.u32()?,
         }),
-        tag => return Err(DecodeError::InvalidTag { what: "option", tag }),
+        tag => {
+            return Err(DecodeError::InvalidTag {
+                what: "option",
+                tag,
+            })
+        }
     };
     Ok(SymbolConfig {
         qty_scale: u[0],
@@ -530,6 +604,7 @@ impl Engine {
         w.u64(self.seq);
         w.u64(self.trade_id);
         w.u64(self.next_ord);
+        put_status(&mut w, self.status);
 
         let slots: Vec<u32> = [Side::Buy, Side::Sell]
             .into_iter()
@@ -549,6 +624,8 @@ impl Engine {
             w.u64(n.executed);
             put_stp(&mut w, n.stp);
             w.u64(n.list);
+            w.u64(n.client_order_id);
+            w.u64(n.user_data);
         }
 
         let pending = self.pending_in_order();
@@ -604,6 +681,7 @@ impl Engine {
         engine.seq = r.u64()?;
         engine.trade_id = r.u64()?;
         engine.next_ord = r.u64()?;
+        engine.status = get_status(&mut r)?;
 
         for _ in 0..r.len()? {
             let id = r.u64()?;
@@ -617,15 +695,23 @@ impl Engine {
             let executed = r.u64()?;
             let stp = get_stp(&mut r)?;
             let list = r.u64()?;
+            let client_order_id = r.u64()?;
+            let user_data = r.u64()?;
             if engine.order(id).is_some() {
                 return Err(DecodeError::InvalidState("duplicate order id"));
             }
             if visible == 0 {
-                return Err(DecodeError::InvalidState("resting order with nothing displayed"));
+                return Err(DecodeError::InvalidState(
+                    "resting order with nothing displayed",
+                ));
             }
-            engine.restore_resting(Node::new(
-                id, account, side, price, visible, hidden, iceberg, orig_qty, executed, stp, list,
-            ));
+            engine.restore_resting(
+                Node::new(
+                    id, account, side, price, visible, hidden, iceberg, orig_qty, executed, stp,
+                    list,
+                )
+                .with_refs(client_order_id, user_data),
+            );
         }
 
         for _ in 0..r.len()? {
@@ -642,7 +728,9 @@ impl Engine {
                 return Err(DecodeError::InvalidState("duplicate order id"));
             }
             if !order.order_type.is_conditional() {
-                return Err(DecodeError::InvalidState("pending order is not conditional"));
+                return Err(DecodeError::InvalidState(
+                    "pending order is not conditional",
+                ));
             }
             engine.restore_pending(p);
         }
@@ -650,7 +738,9 @@ impl Engine {
         for _ in 0..r.len()? {
             let list_id = r.u64()?;
             let kind = get_kind(&mut r)?;
-            let live = (0..r.len()?).map(|_| r.u64()).collect::<Result<Vec<_>, _>>()?;
+            let live = (0..r.len()?)
+                .map(|_| r.u64())
+                .collect::<Result<Vec<_>, _>>()?;
             let held = (0..r.len()?)
                 .map(|_| get_order(&mut r))
                 .collect::<Result<Vec<_>, _>>()?;

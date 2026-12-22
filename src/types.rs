@@ -12,12 +12,14 @@ pub const PRICE_UNCHANGED: Price = 0;
 pub const SIZE_UNCHANGED: i64 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     Buy,
     Sell,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrderConditions(u8);
 
 impl OrderConditions {
@@ -49,6 +51,7 @@ impl BitOr for OrderConditions {
 /// `id` must be unique among orders resting in the same book; it is how
 /// events refer back to the application's own order records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Order {
     pub id: OrderId,
     pub side: Side,

@@ -15,7 +15,10 @@
 //! - O(1) cancel by order id, a sequence number on every event and
 //!   incremental depth updates;
 //! - deterministic state machine with a checksummed command journal,
-//!   snapshots and replay.
+//!   snapshots and replay;
+//! - trading status (normal, cancel-only, halted, call auction with a
+//!   single-price uncross) and rule updates as journaled commands;
+//! - optional `serde` support and a C ABI (`ffi` feature).
 
 mod book;
 mod codec;
@@ -26,8 +29,10 @@ mod types;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-pub use codec::{crc32, decode_command, encode_command, read_journal, DecodeError, JournalRead, JournalWriter};
-pub use engine::{Engine, ListKind, OrderInfo, OrderState};
+pub use codec::{
+    crc32, decode_command, encode_command, read_journal, DecodeError, JournalRead, JournalWriter,
+};
+pub use engine::{BookSnapshot, Engine, ListKind, OrderInfo, OrderState};
 pub use filters::{PercentPrice, SymbolConfig};
 pub use types::*;
 

@@ -5,6 +5,7 @@
 //! which is what makes journal replay and hot standbys possible. It reads no
 //! clock, uses no randomness and never iterates a hash map.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 
 use super::book::{Book, Node, NIL};
@@ -36,6 +37,7 @@ pub(super) struct Pending {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ListKind {
     Oco,
     Oto,
@@ -67,6 +69,7 @@ enum LegEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OrderState {
     Resting,
     Pending,
@@ -75,6 +78,7 @@ pub enum OrderState {
 
 /// A snapshot of one open order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrderInfo {
     pub id: OrderId,
     pub account: AccountId,
@@ -88,6 +92,21 @@ pub struct OrderInfo {
     /// Displayed part of `open_qty`; 0 unless resting.
     pub visible_qty: Quantity,
     pub list: ListId,
+    pub client_order_id: u64,
+    pub user_data: u64,
+}
+
+/// Aggregated price levels of both sides as of event `seq`: apply the
+/// `Depth` events with a greater `seq` on top of it to stay current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BookSnapshot {
+    pub seq: Seq,
+    pub status: TradingStatus,
+    pub last_price: Option<Price>,
+    /// Best first: (price, displayed qty, orders).
+    pub bids: Vec<(Price, u128, u32)>,
+    pub asks: Vec<(Price, u128, u32)>,
 }
 
 struct Taker {
@@ -136,6 +155,7 @@ pub struct Engine {
     fall: BTreeMap<(Price, u64), u32>,
     trailing: BTreeMap<u64, u32>,
     pub(super) lists: BTreeMap<ListId, OrderList>,
+    pub(super) status: TradingStatus,
     index: FxMap<OrderId, Loc>,
     open_orders: FxMap<AccountId, u32>,
     pub(super) last_price: Option<Price>,
@@ -161,6 +181,7 @@ impl Engine {
             fall: BTreeMap::new(),
             trailing: BTreeMap::new(),
             lists: BTreeMap::new(),
+            status: TradingStatus::Normal,
             index: FxMap::default(),
             open_orders: FxMap::default(),
             last_price: None,
@@ -183,6 +204,10 @@ impl Engine {
         self.last_price
     }
 
+    pub fn status(&self) -> TradingStatus {
+        self.status
+    }
+
     /// Sequence number of the last event emitted.
     pub fn seq(&self) -> Seq {
         self.seq
@@ -199,6 +224,52 @@ impl Engine {
     /// Up to `levels` price levels of a side, best first: (price, displayed qty, orders).
     pub fn depth(&self, side: Side, levels: usize) -> Vec<(Price, u128, u32)> {
         self.book.depth(side).take(levels).collect()
+    }
+
+    /// Up to `levels` levels per side, consistent with event `seq`.
+    pub fn book_snapshot(&self, levels: usize) -> BookSnapshot {
+        BookSnapshot {
+            seq: self.seq,
+            status: self.status,
+            last_price: self.last_price,
+            bids: self.depth(Side::Buy, levels),
+            asks: self.depth(Side::Sell, levels),
+        }
+    }
+
+    /// The price and quantity at which the book would uncross now:
+    /// maximum executable quantity, then minimum imbalance, then the price
+    /// closest to the last trade price, then the lowest price. `None` if
+    /// the book is not crossed.
+    pub fn auction_price(&self) -> Option<(Price, u128)> {
+        let (bid, ask) = (self.best_bid()?, self.best_ask()?);
+        if bid < ask {
+            return None;
+        }
+        let bids = self.book.open_by_level(Side::Buy);
+        let asks = self.book.open_by_level(Side::Sell);
+        let mut prices: Vec<Price> = bids
+            .iter()
+            .chain(&asks)
+            .map(|(p, _)| *p)
+            .filter(|p| (ask..=bid).contains(p))
+            .collect();
+        prices.sort_unstable();
+        prices.dedup();
+        let mut best: Option<(Price, u128, u128, u64)> = None;
+        for p in prices {
+            let buy: u128 = bids.iter().filter(|(q, _)| *q >= p).map(|(_, v)| v).sum();
+            let sell: u128 = asks.iter().filter(|(q, _)| *q <= p).map(|(_, v)| v).sum();
+            let (exec, imbalance) = (buy.min(sell), buy.abs_diff(sell));
+            let distance = self.last_price.map_or(0, |last| last.abs_diff(p));
+            let better = best.is_none_or(|(_, e, i, d)| {
+                (exec, Reverse(imbalance), Reverse(distance)) > (e, Reverse(i), Reverse(d))
+            });
+            if better {
+                best = Some((p, exec, imbalance, distance));
+            }
+        }
+        best.filter(|b| b.1 > 0).map(|(p, exec, ..)| (p, exec))
     }
 
     /// Number of open orders: resting, conditional and held.
@@ -227,6 +298,8 @@ impl Engine {
                     open_qty: n.open(),
                     visible_qty: n.visible,
                     list: n.list,
+                    client_order_id: n.client_order_id,
+                    user_data: n.user_data,
                 }
             }
             Loc::Pending(slot) => {
@@ -244,7 +317,17 @@ impl Engine {
     pub fn apply(&mut self, ts: Timestamp, cmd: &Command) -> &[Event] {
         self.events.clear();
         self.ts = ts;
+        let allowed = match self.status {
+            TradingStatus::Halted => false,
+            TradingStatus::CancelOnly => {
+                matches!(cmd, Command::Cancel { .. } | Command::CancelAll { .. })
+            }
+            TradingStatus::Normal | TradingStatus::Auction => true,
+        };
         match cmd {
+            Command::SetStatus(status) => self.cmd_set_status(*status),
+            Command::UpdateConfig(config) => self.cmd_update_config(config),
+            _ if !allowed => self.refuse(cmd),
             Command::New(o) => self.cmd_new(o),
             Command::Cancel { id } => {
                 if !self.cancel_order(*id, CancelReason::User) {
@@ -283,7 +366,86 @@ impl Engine {
         &self.events
     }
 
+    /// Apply one command and pass each event to `sink`.
+    pub fn apply_with(&mut self, ts: Timestamp, cmd: &Command, mut sink: impl FnMut(&Event)) {
+        for event in self.apply(ts, cmd) {
+            sink(event);
+        }
+    }
+
+    /// Apply commands in order, passing every event to `sink`.
+    pub fn apply_batch<'a>(
+        &mut self,
+        cmds: impl IntoIterator<Item = &'a (Timestamp, Command)>,
+        mut sink: impl FnMut(&Event),
+    ) {
+        for (ts, cmd) in cmds {
+            self.apply_with(*ts, cmd, &mut sink);
+        }
+    }
+
     // ----- commands -----
+
+    /// Reject a command the trading status does not allow.
+    fn refuse(&mut self, cmd: &Command) {
+        let reason = RejectReason::TradingStatus;
+        match cmd {
+            Command::New(o) => self.emit(EventKind::Rejected { id: o.id, reason }),
+            Command::Cancel { id } => self.emit(EventKind::CancelRejected { id: *id, reason }),
+            Command::Amend { id, .. } => self.emit(EventKind::AmendRejected { id: *id, reason }),
+            Command::CancelReplace {
+                cancel_id, order, ..
+            } => {
+                self.emit(EventKind::CancelRejected {
+                    id: *cancel_id,
+                    reason,
+                });
+                self.emit(EventKind::Rejected {
+                    id: order.id,
+                    reason,
+                });
+            }
+            Command::Oco {
+                list_id,
+                above,
+                below,
+            } => self.reject_list(*list_id, &[above.id, below.id], reason),
+            Command::Oto {
+                list_id,
+                working,
+                pending,
+            } => self.reject_list(*list_id, &[working.id, pending.id], reason),
+            Command::Otoco {
+                list_id,
+                working,
+                above,
+                below,
+            } => self.reject_list(*list_id, &[working.id, above.id, below.id], reason),
+            Command::CancelAll { .. } | Command::SetStatus(_) | Command::UpdateConfig(_) => {
+                self.emit(EventKind::ControlRejected { reason })
+            }
+        }
+    }
+
+    fn cmd_set_status(&mut self, status: TradingStatus) {
+        self.status = status;
+        self.emit(EventKind::StatusChanged { status });
+        if status == TradingStatus::Normal {
+            self.uncross();
+        }
+    }
+
+    fn cmd_update_config(&mut self, config: &SymbolConfig) {
+        if config.check().is_err() || config.qty_scale != self.config.qty_scale {
+            self.emit(EventKind::ControlRejected {
+                reason: RejectReason::InvalidConfig,
+            });
+            return;
+        }
+        self.config = config.clone();
+        self.book.track_dirty = config.emit_depth;
+        self.emit(EventKind::ConfigUpdated);
+    }
 
     fn cmd_new(&mut self, o: &NewOrder) {
         let checked = self
@@ -316,7 +478,12 @@ impl Engine {
         pending.sort_unstable();
         ids.extend(pending.into_iter().map(|(_, id)| id));
         for list in self.lists.values() {
-            ids.extend(list.held.iter().filter(|o| selected(o.account)).map(|o| o.id));
+            ids.extend(
+                list.held
+                    .iter()
+                    .filter(|o| selected(o.account))
+                    .map(|o| o.id),
+            );
         }
         for id in ids {
             self.cancel_order(id, CancelReason::CancelAll);
@@ -370,13 +537,16 @@ impl Engine {
 
     fn cmd_cancel_replace(&mut self, cancel_id: OrderId, mode: CancelReplaceMode, o: &NewOrder) {
         if mode == CancelReplaceMode::StopOnFailure {
-            let pre = self.config.validate(o, self.last_price).and_then(|_| {
-                if o.id != cancel_id && self.index.contains_key(&o.id) {
-                    Err(RejectReason::DuplicateId)
-                } else {
-                    Ok(())
-                }
-            });
+            let pre = self
+                .check_status(o)
+                .and_then(|_| self.config.validate(o, self.last_price))
+                .and_then(|_| {
+                    if o.id != cancel_id && self.index.contains_key(&o.id) {
+                        Err(RejectReason::DuplicateId)
+                    } else {
+                        Ok(())
+                    }
+                });
             if let Err(reason) = pre {
                 self.emit(EventKind::Rejected { id: o.id, reason });
                 return;
@@ -435,7 +605,8 @@ impl Engine {
         let checked = self
             .check_list_id(list_id)
             .and_then(|_| {
-                let working_ok = matches!(working.order_type, OrderType::Limit | OrderType::LimitMaker);
+                let working_ok =
+                    matches!(working.order_type, OrderType::Limit | OrderType::LimitMaker);
                 let mut sorted = ids.clone();
                 sorted.sort_unstable();
                 sorted.dedup();
@@ -509,6 +680,7 @@ impl Engine {
         if self.index.contains_key(&o.id) {
             return Err(RejectReason::DuplicateId);
         }
+        self.check_status(o)?;
         self.config.validate(o, self.last_price)?;
         if o.order_type == OrderType::LimitMaker {
             if let Some((best, _)) = self.book.best(opposite(o.side)) {
@@ -522,6 +694,16 @@ impl Engine {
             && self.condition_met(o, o.stop_price)
         {
             return Err(RejectReason::WouldTriggerImmediately);
+        }
+        Ok(())
+    }
+
+    /// During an auction only GTC limit orders are accepted.
+    fn check_status(&self, o: &NewOrder) -> Result<(), RejectReason> {
+        if self.status == TradingStatus::Auction
+            && (o.order_type != OrderType::Limit || o.tif != TimeInForce::Gtc)
+        {
+            return Err(RejectReason::TradingStatus);
         }
         Ok(())
     }
@@ -557,6 +739,8 @@ impl Engine {
             qty: o.qty,
             quote_qty: o.quote_qty,
             stop_price: o.stop_price,
+            client_order_id: o.client_order_id,
+            user_data: o.user_data,
         });
         if o.order_type.is_conditional() {
             self.add_pending(o, list);
@@ -568,6 +752,10 @@ impl Engine {
     /// Match an order of type `ty` (Limit, LimitMaker or Market) and rest,
     /// expire or complete it.
     fn submit(&mut self, o: &NewOrder, ty: OrderType, list: ListId) {
+        if self.status == TradingStatus::Auction {
+            self.rest(o, 0, o.qty, list);
+            return;
+        }
         let quote = (ty == OrderType::Market && o.quote_qty != 0)
             .then(|| o.quote_qty as u128 * self.config.qty_scale as u128);
         let mut taker = Taker {
@@ -575,7 +763,11 @@ impl Engine {
             account: o.account,
             side: o.side,
             limit: (ty != OrderType::Market).then_some(o.price),
-            remaining: if quote.is_some() { Quantity::MAX } else { o.qty },
+            remaining: if quote.is_some() {
+                Quantity::MAX
+            } else {
+                o.qty
+            },
             quote,
             stp: o.stp,
             executed: 0,
@@ -642,19 +834,22 @@ impl Engine {
         } else {
             (open, 0)
         };
-        let slot = self.book.insert(Node::new(
-            o.id,
-            o.account,
-            o.side,
-            o.price,
-            visible,
-            hidden,
-            o.iceberg_qty,
-            o.qty,
-            executed,
-            o.stp,
-            list,
-        ));
+        let slot = self.book.insert(
+            Node::new(
+                o.id,
+                o.account,
+                o.side,
+                o.price,
+                visible,
+                hidden,
+                o.iceberg_qty,
+                o.qty,
+                executed,
+                o.stp,
+                list,
+            )
+            .with_refs(o.client_order_id, o.user_data),
+        );
         self.index.insert(o.id, Loc::Book(slot));
         self.inc_open(o.account);
     }
@@ -716,7 +911,16 @@ impl Engine {
             maker: maker.id,
             taker_account: t.account,
             maker_account: maker.account,
+            notional: price as u128 * qty as u128,
+            taker_open: if t.quote.is_some() { 0 } else { t.remaining },
+            maker_open: self.book.node(slot).open(),
         });
+        self.settle(slot, qty);
+    }
+
+    /// After a resting order traded `qty`: complete it, or refresh its
+    /// iceberg slice and report its first execution to its list.
+    fn settle(&mut self, slot: u32, qty: Quantity) {
         let node = *self.book.node(slot);
         let first_fill = node.executed == qty;
         if node.visible == 0 && node.hidden == 0 {
@@ -732,6 +936,68 @@ impl Engine {
                 self.leg(node.list, node.id, LegEvent::Executed);
             }
         }
+    }
+
+    // ----- call auction -----
+
+    /// Match the crossed part of the book at single prices until it no
+    /// longer crosses.
+    fn uncross(&mut self) {
+        while let Some((price, _)) = self.auction_price() {
+            if !self.uncross_at(price) {
+                break;
+            }
+        }
+    }
+
+    /// Match bids at or above `price` against asks at or below it, in
+    /// priority order. When both orders of a pair belong to one account
+    /// and either asks for self-trade prevention, the sell order expires.
+    fn uncross_at(&mut self, price: Price) -> bool {
+        let mut executed: u128 = 0;
+        let mut changed = false;
+        while let (Some((bid_price, bid)), Some((ask_price, ask))) =
+            (self.book.best(Side::Buy), self.book.best(Side::Sell))
+        {
+            if bid_price < price || ask_price > price {
+                break;
+            }
+            changed = true;
+            let (b, a) = (*self.book.node(bid), *self.book.node(ask));
+            if b.account == a.account && (b.stp != StpMode::None || a.stp != StpMode::None) {
+                self.expire_maker(ask);
+                continue;
+            }
+            let qty = b.visible.min(a.visible);
+            self.trade_id += 1;
+            self.book.fill(bid, qty);
+            self.book.fill(ask, qty);
+            self.last_price = Some(price);
+            self.path.push(price);
+            self.emit(EventKind::Trade {
+                trade_id: self.trade_id,
+                price,
+                qty,
+                taker_side: Side::Buy,
+                taker: b.id,
+                maker: a.id,
+                taker_account: b.account,
+                maker_account: a.account,
+                notional: price as u128 * qty as u128,
+                taker_open: self.book.node(bid).open(),
+                maker_open: self.book.node(ask).open(),
+            });
+            self.settle(bid, qty);
+            self.settle(ask, qty);
+            executed += qty as u128;
+        }
+        if executed > 0 {
+            self.emit(EventKind::AuctionUncross {
+                price,
+                qty: executed,
+            });
+        }
+        changed
     }
 
     fn expire_maker(&mut self, slot: u32) {
@@ -823,7 +1089,11 @@ impl Engine {
             self.emit(EventKind::Canceled {
                 id: o.id,
                 open_qty: o.qty,
-                reason: if o.id == id { reason } else { CancelReason::OrderList },
+                reason: if o.id == id {
+                    reason
+                } else {
+                    CancelReason::OrderList
+                },
             });
         }
         match working {
@@ -1198,7 +1468,8 @@ impl Engine {
             return Err("per-account open order counts are wrong".into());
         }
         if let (Some(bid), Some(ask)) = (self.best_bid(), self.best_ask()) {
-            if bid >= ask {
+            // An auction leaves the book crossed until trading returns to normal.
+            if bid >= ask && self.status == TradingStatus::Normal {
                 return Err(format!("crossed book: {bid} >= {ask}"));
             }
         }
@@ -1254,6 +1525,8 @@ fn pending_info(o: &NewOrder, state: OrderState, list: ListId) -> OrderInfo {
         open_qty: o.qty,
         visible_qty: 0,
         list,
+        client_order_id: o.client_order_id,
+        user_data: o.user_data,
     }
 }
 
@@ -1289,7 +1562,8 @@ fn trail(p: &mut Pending, price: Price) -> bool {
 }
 
 fn check_oco_pair(above: &NewOrder, below: &NewOrder) -> Result<(), RejectReason> {
-    let leg_ok = |o: &NewOrder| o.order_type == OrderType::LimitMaker || o.order_type.is_conditional();
+    let leg_ok =
+        |o: &NewOrder| o.order_type == OrderType::LimitMaker || o.order_type.is_conditional();
     let key = |o: &NewOrder| {
         if o.order_type == OrderType::LimitMaker {
             o.price

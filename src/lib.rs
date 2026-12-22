@@ -9,6 +9,8 @@
 
 mod depth;
 mod event;
+#[cfg(feature = "ffi")]
+pub mod ffi;
 mod order_book;
 pub mod spot;
 mod types;

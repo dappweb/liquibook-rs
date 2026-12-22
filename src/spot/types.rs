@@ -1,5 +1,6 @@
 //! Commands, orders and events of the spot matching engine.
 
+use super::filters::SymbolConfig;
 use crate::types::{OrderId, Price, Quantity, Side};
 
 pub type AccountId = u64;
@@ -10,6 +11,7 @@ pub type TradeId = u64;
 pub type Timestamp = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OrderType {
     Limit,
     /// Post-only: rejected if it would trade on entry.
@@ -49,6 +51,7 @@ impl OrderType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimeInForce {
     Gtc,
     Ioc,
@@ -58,6 +61,7 @@ pub enum TimeInForce {
 /// Self-trade prevention, applied with the taker's mode when the taker and
 /// a maker belong to the same account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StpMode {
     None,
     ExpireTaker,
@@ -66,6 +70,7 @@ pub enum StpMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CancelReplaceMode {
     /// Place the new order only if the cancel succeeds. The new order is
     /// validated first; if it is invalid nothing is cancelled.
@@ -77,6 +82,7 @@ pub enum CancelReplaceMode {
 /// An order request. Prices are in quote minor units per whole base unit;
 /// quantities are in base minor units (see `SymbolConfig::qty_scale`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NewOrder {
     /// Unique among the open orders of the symbol.
     pub id: OrderId,
@@ -98,6 +104,10 @@ pub struct NewOrder {
     /// Displayed quantity of an iceberg order; 0 for a fully displayed order.
     pub iceberg_qty: Quantity,
     pub stp: StpMode,
+    /// Caller's own order reference, echoed in `Accepted` and `OrderInfo`.
+    pub client_order_id: u64,
+    /// Opaque caller data, e.g. a gateway session or trace id.
+    pub user_data: u64,
 }
 
 impl NewOrder {
@@ -115,6 +125,8 @@ impl NewOrder {
             trailing_delta: 0,
             iceberg_qty: 0,
             stp: StpMode::None,
+            client_order_id: 0,
+            user_data: 0,
         }
     }
 
@@ -234,6 +246,16 @@ impl NewOrder {
         self
     }
 
+    pub fn with_client_order_id(mut self, client_order_id: u64) -> Self {
+        self.client_order_id = client_order_id;
+        self
+    }
+
+    pub fn with_user_data(mut self, user_data: u64) -> Self {
+        self.user_data = user_data;
+        self
+    }
+
     /// Conditional orders that trigger when the last price rises to the stop
     /// price: buy stop-loss and sell take-profit. The others trigger when it
     /// falls to the stop price.
@@ -245,8 +267,24 @@ impl NewOrder {
     }
 }
 
+/// Trading phase of the symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TradingStatus {
+    /// Continuous trading.
+    Normal,
+    /// Cancels only: new orders, amends and order lists are rejected.
+    CancelOnly,
+    /// Nothing but status and configuration changes is accepted.
+    Halted,
+    /// Call auction: GTC limit orders rest without matching, so the book may
+    /// cross; switching to `Normal` uncrosses it at a single price.
+    Auction,
+}
+
 /// An input to the engine. Commands are applied strictly in sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Command {
     New(NewOrder),
     Cancel {
@@ -285,9 +323,16 @@ pub enum Command {
         above: NewOrder,
         below: NewOrder,
     },
+    /// Change the trading phase. Leaving an auction for `Normal` uncrosses
+    /// the book.
+    SetStatus(TradingStatus),
+    /// Replace the symbol rules. Open orders are kept as they are;
+    /// `qty_scale` cannot change.
+    UpdateConfig(SymbolConfig),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RejectReason {
     DuplicateId,
     DuplicateListId,
@@ -315,9 +360,14 @@ pub enum RejectReason {
     NotAmendable,
     /// Cancel-replace in stop-on-failure mode and the cancel failed.
     CancelFailed,
+    /// Not allowed in the current trading status.
+    TradingStatus,
+    /// `UpdateConfig` with invalid rules or a different `qty_scale`.
+    InvalidConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CancelReason {
     User,
     CancelAll,
@@ -327,6 +377,7 @@ pub enum CancelReason {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExpireReason {
     ImmediateOrCancel,
     FillOrKill,
@@ -336,6 +387,7 @@ pub enum ExpireReason {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ListStatus {
     ExecStarted,
     AllDone,
@@ -343,6 +395,7 @@ pub enum ListStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EventKind {
     /// The order passed validation; it is now matching, resting or (for a
     /// conditional order) waiting for its trigger.
@@ -355,6 +408,8 @@ pub enum EventKind {
         qty: Quantity,
         quote_qty: u64,
         stop_price: Price,
+        client_order_id: u64,
+        user_data: u64,
     },
     Rejected {
         id: OrderId,
@@ -369,6 +424,13 @@ pub enum EventKind {
         maker: OrderId,
         taker_account: AccountId,
         maker_account: AccountId,
+        /// Exactly `price * qty`; the quote amount is `notional / qty_scale`.
+        notional: u128,
+        /// Open quantity of the taker after this trade; 0 for a market
+        /// order sized in quote quantity.
+        taker_open: Quantity,
+        /// Open quantity of the maker after this trade.
+        maker_open: Quantity,
     },
     /// Terminal: the order's whole quantity traded.
     Filled {
@@ -415,10 +477,26 @@ pub enum EventKind {
         qty: u128,
         count: u32,
     },
+    StatusChanged {
+        status: TradingStatus,
+    },
+    ConfigUpdated,
+    /// A `SetStatus` or `UpdateConfig` command, or a `CancelAll` while
+    /// halted, was refused.
+    ControlRejected {
+        reason: RejectReason,
+    },
+    /// An auction uncrossed at `price`, executing `qty`; its trades precede
+    /// this event. In auction trades the buy order is reported as the taker.
+    AuctionUncross {
+        price: Price,
+        qty: u128,
+    },
 }
 
 /// An engine output. `seq` increases by one with every event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Event {
     pub seq: Seq,
     pub ts: Timestamp,

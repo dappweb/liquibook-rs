@@ -25,6 +25,8 @@ pub(crate) struct Node {
     pub executed: Quantity,
     pub stp: StpMode,
     pub list: ListId,
+    pub client_order_id: u64,
+    pub user_data: u64,
     prev: u32,
     next: u32,
 }
@@ -56,9 +58,17 @@ impl Node {
             executed,
             stp,
             list,
+            client_order_id: 0,
+            user_data: 0,
             prev: NIL,
             next: NIL,
         }
+    }
+
+    pub fn with_refs(mut self, client_order_id: u64, user_data: u64) -> Self {
+        self.client_order_id = client_order_id;
+        self.user_data = user_data;
+        self
     }
 
     pub fn open(&self) -> Quantity {
@@ -269,7 +279,24 @@ impl Book {
         }
     }
 
-        /// Recompute every level from its queue and compare with the aggregates.
+    /// Levels of a side in ascending price order with their total open
+    /// quantity, iceberg reserves included.
+    pub fn open_by_level(&self, side: Side) -> Vec<(Price, u128)> {
+        self.levels(side)
+            .iter()
+            .map(|(&price, level)| {
+                let (mut open, mut slot) = (0u128, level.head);
+                while slot != NIL {
+                    let n = &self.nodes[slot as usize];
+                    open += n.open() as u128;
+                    slot = n.next;
+                }
+                (price, open)
+            })
+            .collect()
+    }
+
+    /// Recompute every level from its queue and compare with the aggregates.
     pub fn check(&self) -> Result<(), String> {
         for side in [Side::Buy, Side::Sell] {
             for (&price, level) in self.levels(side) {

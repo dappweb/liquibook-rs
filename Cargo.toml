@@ -9,7 +9,17 @@ homepage = "https://dappweb.ai"
 keywords = ["orderbook", "matching-engine", "trading", "exchange", "liquibook"]
 categories = ["finance", "data-structures"]
 
+[features]
+# Serialize and deserialize commands, events, orders and configs.
+serde = ["dep:serde"]
+# C ABI for the spot engine; see include/liquibook_spot.h.
+ffi = []
+
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
 
 [profile.release]
 lto = true

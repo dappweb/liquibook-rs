@@ -88,10 +88,11 @@ impl Gen {
                 NewOrder::stop_loss(id, account, side, activation, qty)
                     .with_trailing_delta(self.rng.range(10, 500) as u32)
             }
-            _ => NewOrder::limit(id, account, side, price, qty.max(2) * 3)
-                .with_iceberg(qty.max(2)),
+            _ => NewOrder::limit(id, account, side, price, qty.max(2) * 3).with_iceberg(qty.max(2)),
         };
         o.with_stp(self.stp())
+            .with_client_order_id(self.rng.range(0, 1000))
+            .with_user_data(self.rng.range(0, 1000))
     }
 
     fn oco_pair(&mut self) -> (NewOrder, NewOrder) {
@@ -112,7 +113,18 @@ impl Gen {
     }
 
     fn command(&mut self) -> Command {
-        match self.rng.below(100) {
+        match self.rng.below(102) {
+            100 => Command::SetStatus(match self.rng.below(20) {
+                0..=9 => TradingStatus::Normal,
+                10..=14 => TradingStatus::Auction,
+                15..=17 => TradingStatus::CancelOnly,
+                _ => TradingStatus::Halted,
+            }),
+            101 => Command::UpdateConfig(SymbolConfig {
+                max_num_orders: self.rng.range(4, 12) as u32,
+                tick_size: if self.rng.chance(10) { 0 } else { 1 },
+                ..config()
+            }),
             0..=59 => Command::New(self.order()),
             60..=71 => Command::Cancel {
                 id: self.known_id(),
@@ -151,8 +163,13 @@ impl Gen {
                 let id = self.id();
                 let account = self.rng.range(1, 4);
                 let side = self.side();
-                let working =
-                    NewOrder::limit(id, account, side, self.rng.range(95, 105), self.rng.range(1, 10));
+                let working = NewOrder::limit(
+                    id,
+                    account,
+                    side,
+                    self.rng.range(95, 105),
+                    self.rng.range(1, 10),
+                );
                 let mut pending = self.order();
                 pending.account = account;
                 Command::Oto {
@@ -161,7 +178,7 @@ impl Gen {
                     pending,
                 }
             }
-            _ => {
+            96..=99 => {
                 self.next_list += 1;
                 let id = self.id();
                 let (mut above, mut below) = self.oco_pair();
@@ -182,6 +199,7 @@ impl Gen {
                     below,
                 }
             }
+            _ => unreachable!(),
         }
     }
 }
@@ -241,10 +259,15 @@ impl Ledger {
         }
         for ev in events {
             match ev.kind {
-                EventKind::Accepted { id, qty, quote_qty, .. } => {
+                EventKind::Accepted {
+                    id, qty, quote_qty, ..
+                } => {
                     let size = if quote_qty == 0 { Some(qty) } else { None };
                     assert_eq!(self.requested.get(&id).copied().flatten(), size);
-                    assert!(self.target.insert(id, size).is_none(), "accepted twice: {id}");
+                    assert!(
+                        self.target.insert(id, size).is_none(),
+                        "accepted twice: {id}"
+                    );
                 }
                 EventKind::Trade {
                     qty, taker, maker, ..
@@ -268,7 +291,8 @@ impl Ledger {
                         assert_eq!(self.traded.get(&id).copied().unwrap_or(0), *target, "{id}");
                     }
                 }
-                EventKind::Canceled { id, open_qty, .. } | EventKind::Expired { id, open_qty, .. } => {
+                EventKind::Canceled { id, open_qty, .. }
+                | EventKind::Expired { id, open_qty, .. } => {
                     *self.terminal.entry(id).or_default() += 1;
                     if let Some(Some(target)) = self.target.get(&id) {
                         let traded = self.traded.get(&id).copied().unwrap_or(0);
@@ -302,13 +326,17 @@ impl Ledger {
             }
         }
         for (i, side) in [Buy, Sell].into_iter().enumerate() {
-            let mirror: Vec<(u64, u128, u32)> =
-                self.depth[i].iter().map(|(p, (q, c))| (*p, *q, *c)).collect();
+            let mirror: Vec<(u64, u128, u32)> = self.depth[i]
+                .iter()
+                .map(|(p, (q, c))| (*p, *q, *c))
+                .collect();
             let mut actual = e.depth(side, usize::MAX);
             actual.sort_unstable_by_key(|l| l.0);
             assert_eq!(mirror, actual, "depth events disagree with the book");
         }
-        if let (Some(bid), Some(ask)) = (e.best_bid(), e.best_ask()) {
+        if let (Some(bid), Some(ask), TradingStatus::Normal) =
+            (e.best_bid(), e.best_ask(), e.status())
+        {
             assert!(bid < ask, "crossed book {bid} >= {ask}");
         }
     }
@@ -331,6 +359,9 @@ struct Coverage {
     would_take: u64,
     would_trigger: u64,
     max_orders: u64,
+    auction_uncross: u64,
+    status_refused: u64,
+    config_updated: u64,
 }
 
 fn run_seed(seed: u64, ops: usize) -> Coverage {
@@ -341,8 +372,7 @@ fn run_seed(seed: u64, ops: usize) -> Coverage {
         next_list: 0,
         ids: Vec::new(),
     };
-    let commands: Vec<(Timestamp, Command)> =
-        (0..ops).map(|i| (i as u64, gen.command())).collect();
+    let commands: Vec<(Timestamp, Command)> = (0..ops).map(|i| (i as u64, gen.command())).collect();
 
     let mut engine = Engine::new(config()).unwrap();
     let mut ledger = Ledger::default();
@@ -380,20 +410,33 @@ fn run_seed(seed: u64, ops: usize) -> Coverage {
                     cov.triggered += 1;
                     cov.trailing_triggered += trailing_ids.contains(&id) as u64;
                 }
-                EventKind::Expired { reason: ExpireReason::SelfTrade, .. } => cov.self_trade += 1,
-                EventKind::Expired { reason: ExpireReason::FillOrKill, .. } => cov.fok_expired += 1,
+                EventKind::Expired {
+                    reason: ExpireReason::SelfTrade,
+                    ..
+                } => cov.self_trade += 1,
+                EventKind::Expired {
+                    reason: ExpireReason::FillOrKill,
+                    ..
+                } => cov.fok_expired += 1,
                 EventKind::Amended { .. } => cov.amended += 1,
-                EventKind::ListStatus { status: ListStatus::AllDone, .. } => cov.list_done += 1,
-                EventKind::Canceled { reason: CancelReason::OrderList, .. } => {
-                    cov.list_canceled_leg += 1
-                }
+                EventKind::ListStatus {
+                    status: ListStatus::AllDone,
+                    ..
+                } => cov.list_done += 1,
+                EventKind::Canceled {
+                    reason: CancelReason::OrderList,
+                    ..
+                } => cov.list_canceled_leg += 1,
                 EventKind::Accepted { id, .. } if held_ids.contains(&id) => cov.held_released += 1,
                 EventKind::Rejected { reason, .. } => match reason {
                     RejectReason::WouldTake => cov.would_take += 1,
                     RejectReason::WouldTriggerImmediately => cov.would_trigger += 1,
                     RejectReason::MaxNumOrders => cov.max_orders += 1,
+                    RejectReason::TradingStatus => cov.status_refused += 1,
                     _ => {}
                 },
+                EventKind::AuctionUncross { .. } => cov.auction_uncross += 1,
+                EventKind::ConfigUpdated => cov.config_updated += 1,
                 _ => {}
             }
         }
@@ -408,7 +451,11 @@ fn run_seed(seed: u64, ops: usize) -> Coverage {
     // Restore mid-stream and continue: same events, same final state.
     let mut restored = Engine::restore(&snapshot.unwrap()).unwrap();
     for (i, (ts, cmd)) in commands.iter().enumerate().skip(split) {
-        assert_eq!(restored.apply(*ts, cmd), all_events[i].as_slice(), "seed {seed} cmd {i}");
+        assert_eq!(
+            restored.apply(*ts, cmd),
+            all_events[i].as_slice(),
+            "seed {seed} cmd {i}"
+        );
     }
     assert_eq!(restored.state_hash(), engine.state_hash());
 
@@ -443,6 +490,9 @@ fn random_streams_keep_invariants_and_replay() {
         total.would_take += c.would_take;
         total.would_trigger += c.would_trigger;
         total.max_orders += c.max_orders;
+        total.auction_uncross += c.auction_uncross;
+        total.status_refused += c.status_refused;
+        total.config_updated += c.config_updated;
     }
     println!("{total:#?}");
     let counts = [
@@ -459,8 +509,14 @@ fn random_streams_keep_invariants_and_replay() {
         total.would_take,
         total.would_trigger,
         total.max_orders,
+        total.auction_uncross,
+        total.status_refused,
+        total.config_updated,
     ];
-    assert!(counts.iter().all(|&n| n >= 20), "feature not exercised: {total:#?}");
+    assert!(
+        counts.iter().all(|&n| n >= 20),
+        "feature not exercised: {total:#?}"
+    );
 }
 
 #[test]

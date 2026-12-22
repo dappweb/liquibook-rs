@@ -17,6 +17,25 @@ It provides two engines in one crate:
 - **Determinism & Disaster Recovery**: Pure `Engine::apply(ts, &Command) -> &[Event]` state machine (no wall clock, no RNG, no hash-map iteration); CRC32-framed binary input journal with torn-tail recovery; canonical snapshots with `state_hash()` and full replay verification.
 - **Advanced Orders**: Iceberg orders, trailing stop (with optional activation price), `OCO`, `OTO`, and `OTOCO`.
 
+## Integration Interfaces
+
+Everything below goes through the same journaled, deterministic command stream, so replay and snapshots reproduce it exactly.
+
+- **Trading status**: `Command::SetStatus(TradingStatus::{Normal, CancelOnly, Halted, Auction})`. `Halted` refuses every order command, `CancelOnly` accepts only `Cancel` / `CancelAll`, and refusals carry `RejectReason::TradingStatus`.
+- **Call auction**: in `Auction` status, limit GTC orders rest without matching. `Engine::auction_price()` reports the indicative price and volume. Returning to `Normal` uncrosses the book at one price: the price that executes the most, then has the smallest imbalance, then is closest to the last price, then is the lowest. The engine then emits `AuctionUncross { price, qty }`.
+- **Rule updates**: `Command::UpdateConfig(SymbolConfig)` changes filters at runtime. An invalid config, or one that changes `qty_scale`, is refused with `ControlRejected { InvalidConfig }`.
+- **Ledger fields**: `Trade` carries an exact `notional` (`price * qty`, u128) and the remaining `taker_open` / `maker_open`. `NewOrder::with_client_order_id` / `with_user_data` are echoed in `Accepted` and `Engine::order()`, and kept in snapshots.
+- **Book snapshot**: `Engine::book_snapshot(levels)` returns aggregated levels tagged with the event `seq`. Applying `Depth` events with a greater `seq` keeps a mirror current.
+- **Callbacks and batches**: `apply_with(ts, &cmd, |event| ..)` and `apply_batch(&cmds, |event| ..)`.
+- **Optional features** (the default build has no dependencies):
+  - `serde`: `Serialize` / `Deserialize` for commands, events, orders, configs and snapshots.
+  - `ffi`: a C ABI, declared in [`include/liquibook_spot.h`](include/liquibook_spot.h). See [`examples/ffi/demo.c`](examples/ffi/demo.c):
+
+```bash
+cargo rustc --release --lib --features ffi --crate-type staticlib
+cc -O2 -Iinclude examples/ffi/demo.c target/release/libliquibook.a -o target/ffi_demo && ./target/ffi_demo
+```
+
 ## Benchmarks (`examples/spot_perf.rs`, 1,000,000 ops, `--release`)
 
 | Workload | Latency | Throughput |
@@ -28,7 +47,7 @@ It provides two engines in one crate:
 ## Quick Start
 
 ```bash
-cargo test --release --all-targets
+cargo test --release --all-targets --all-features
 cargo run --release --example spot_perf
 ```
 

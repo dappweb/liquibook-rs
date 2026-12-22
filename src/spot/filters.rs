@@ -6,6 +6,7 @@ use crate::types::{Price, Quantity, Side};
 /// Allowed price band relative to the last trade price, in basis points
 /// (10000 = 1x), as in `PERCENT_PRICE_BY_SIDE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PercentPrice {
     pub bid_up_bps: u32,
     pub bid_down_bps: u32,
@@ -14,6 +15,7 @@ pub struct PercentPrice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SymbolConfig {
     /// Base minor units per whole base unit: the notional of `qty` at
     /// `price` is `price * qty / qty_scale` quote minor units.
@@ -92,8 +94,7 @@ impl SymbolConfig {
         if self.market_min_qty == 0 || self.market_min_qty > self.market_max_qty {
             return Err("invalid market quantity range");
         }
-        if self.min_trailing_delta > self.max_trailing_delta || self.max_trailing_delta >= 10_000
-        {
+        if self.min_trailing_delta > self.max_trailing_delta || self.max_trailing_delta >= 10_000 {
             return Err("invalid trailing delta range");
         }
         Ok(())
@@ -107,7 +108,11 @@ impl SymbolConfig {
 
     pub(crate) fn valid_lot(&self, qty: Quantity, market: bool) -> bool {
         let (min, max, step) = if market {
-            (self.market_min_qty, self.market_max_qty, self.market_step_size)
+            (
+                self.market_min_qty,
+                self.market_max_qty,
+                self.market_step_size,
+            )
         } else {
             (self.min_qty, self.max_qty, self.step_size)
         };
@@ -240,7 +245,11 @@ impl SymbolConfig {
                 self.check_quote(o.quote_qty)?;
             } else {
                 // Stop-market orders are estimated at their stop price.
-                let reference = if ty == OrderType::Market { last } else { Some(o.stop_price) };
+                let reference = if ty == OrderType::Market {
+                    last
+                } else {
+                    Some(o.stop_price)
+                };
                 if let Some(price) = reference.filter(|p| *p != 0) {
                     self.check_notional(price, o.qty)?;
                 }
