@@ -2,6 +2,8 @@
 
 High-performance, zero-dependency, deterministic order matching engine in Rust, open-sourced by [DappWeb](https://dappweb.ai) under the MIT License.
 
+![liquibook-rs vs Binance spot matching](docs/liquibook-rs-vs-binance.jpg)
+
 It provides two engines in one crate:
 
 1. **`liquibook::OrderBook` / `DepthOrderBook`** — A faithful Rust port of [OCI Liquibook](https://github.com/enewhuis/liquibook), passing all 246 C++ unit-test parity cases.
